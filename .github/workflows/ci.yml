@@ -1,4 +1,4 @@
-# Made by Argus (pipeline 4). Argus opened this as a pull request; edit it as
+# Made by Argus (pipeline 5). Argus opened this as a pull request; edit it as
 # you like. Argus offers updates to it while this first line stays.
 #
 # Builds deals-scanner.
@@ -16,11 +16,12 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: ["main"]
   workflow_dispatch:
 
-# Each job asks for what it needs: the jobs that build a pull request's code
-# can push images only, and only the gate, which runs none of it, can merge.
+# Each job asks for what it needs: build/test jobs hold contents:read only,
+# separate push jobs hold packages:write on non-PR pushes, and only the gate
+# can merge.
 permissions:
   contents: read
 
@@ -29,7 +30,6 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      packages: write   # push to GHCR from main
     env:
       IMAGE: "ghcr.io/devinmb/deals-scanner"
     steps:
@@ -76,7 +76,7 @@ jobs:
             exit 1
           fi
           printf '%s\n' "$SMOKE_ENV" > smoke.env
-          docker run -d --name smoke --env-file smoke.env app:ci
+          docker run -d --name smoke --cap-drop ALL --security-opt no-new-privileges --env-file smoke.env app:ci
           for i in $(seq 1 60); do
             s=$(docker inspect -f '{{.State.Health.Status}}' smoke)
             [ "$s" = healthy ] && { echo "healthy after ${i}x2 s"; exit 0; }
@@ -95,8 +95,33 @@ jobs:
           ignore-unfixed: true
           exit-code: "1"
 
+  ci-push:
+    needs: [ci]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write   # push to GHCR from main
+    env:
+      IMAGE: "ghcr.io/devinmb/deals-scanner"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - id: week
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+      - name: Build from cache
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: "."
+          file: "./Dockerfile"
+          load: true
+          tags: app:ci
+          build-args: |
+            COMMIT=${{ github.sha }}
+          cache-from: type=gha,scope=ci-${{ steps.week.outputs.week }}
       - name: Push to GHCR
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -129,9 +154,18 @@ jobs:
           # The update's kind, from Dependabot's own commits (the lines fetch-metadata
           # reads): the largest change across every package it bumps.
           owner=${GITHUB_REPOSITORY%%/*}
-          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls?head=$owner:$BRANCH&state=open" \
+          pr=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f head="$owner:$BRANCH" -f state=open \
             --jq '[.[] | select(.user.login == "dependabot[bot]")][0].number // empty')
           [ -n "$pr" ] || { echo "No open Dependabot pull request for $BRANCH"; exit 0; }
+          other=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr/commits" \
+            --jq '[.[] | select(.author.login != "dependabot[bot]" and .author.login != "github-actions[bot]")] | length')
+          if [ -n "$other" ] && [ "$other" != 0 ]; then
+            echo "PR #$pr contains commits from other authors; skipping auto-merge"
+            echo "pr=$pr" >> "$GITHUB_OUTPUT"
+            echo "kind=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           types=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr/commits" \
             --jq '.[] | select(.author.login == "dependabot[bot]") | .commit.message' \
             | grep -o 'version-update:semver-[a-z]*' || true)
@@ -146,6 +180,7 @@ jobs:
               from=${pair% *} to=${pair#* }
               part() { v=$1.0.0; v=${v#*.}; echo "${v%%.*}"; }  # the minor of 1.2.3 is 2
               if [ "${from%%.*}" != "${to%%.*}" ]; then kind=major
+              elif [ "${from%%.*}" = 0 ] && [ "$(part "$from")" != "$(part "$to")" ]; then kind=major
               elif [ "$(part "$from")" != "$(part "$to")" ]; then kind=minor
               else kind=patch; fi
             fi
@@ -161,6 +196,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ steps.meta.outputs.pr }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           UPDATE: ${{ steps.meta.outputs.kind }}
         run: |
           set -eu
@@ -170,7 +206,7 @@ jobs:
           merged=
           for try in 1 2 3 4 5 6; do
             for how in squash merge rebase; do
-              if out=$(gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --$how --delete-branch 2>&1); then merged=$how; break 2; fi
+              if out=$(gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --$how --delete-branch --match-head-commit "$HEAD_SHA" 2>&1); then merged=$how; break 2; fi
               case $out in *"not allowed"*) ;; *) break ;; esac
             done
             echo "Merge attempt $try: $out"; sleep 20
@@ -214,9 +250,18 @@ jobs:
           # The update's kind, from Dependabot's own commits (the lines fetch-metadata
           # reads): the largest change across every package it bumps.
           owner=${GITHUB_REPOSITORY%%/*}
-          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls?head=$owner:$BRANCH&state=open" \
+          pr=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f head="$owner:$BRANCH" -f state=open \
             --jq '[.[] | select(.user.login == "dependabot[bot]")][0].number // empty')
           [ -n "$pr" ] || { echo "No open Dependabot pull request for $BRANCH"; exit 0; }
+          other=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr/commits" \
+            --jq '[.[] | select(.author.login != "dependabot[bot]" and .author.login != "github-actions[bot]")] | length')
+          if [ -n "$other" ] && [ "$other" != 0 ]; then
+            echo "PR #$pr contains commits from other authors; skipping auto-merge"
+            echo "pr=$pr" >> "$GITHUB_OUTPUT"
+            echo "kind=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           types=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr/commits" \
             --jq '.[] | select(.author.login == "dependabot[bot]") | .commit.message' \
             | grep -o 'version-update:semver-[a-z]*' || true)
@@ -231,6 +276,7 @@ jobs:
               from=${pair% *} to=${pair#* }
               part() { v=$1.0.0; v=${v#*.}; echo "${v%%.*}"; }  # the minor of 1.2.3 is 2
               if [ "${from%%.*}" != "${to%%.*}" ]; then kind=major
+              elif [ "${from%%.*}" = 0 ] && [ "$(part "$from")" != "$(part "$to")" ]; then kind=major
               elif [ "$(part "$from")" != "$(part "$to")" ]; then kind=minor
               else kind=patch; fi
             fi
@@ -250,7 +296,8 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -eu
-          now=$(gh api "repos/$GITHUB_REPOSITORY/branches/$BASE" --jq .commit.sha)
+          base_enc=$(jq -rn --arg s "$BASE" '$s|@uri')
+          now=$(gh api "repos/$GITHUB_REPOSITORY/branches/$base_enc" --jq .commit.sha)
           if [ "$now" = "$BUILT_ON" ]; then
             echo "Built on the current $BASE: the failure is the update's own."; exit 0
           fi
